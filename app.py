@@ -49,6 +49,19 @@ CLIENT_RESTART_WORDS = {"restart", "recommencer"}
 # Clients can type this to ask for their data to be deleted (see /privacy).
 DELETE_WORDS = {"delete", "supprimer"}
 
+# Counselors' own WhatsApp numbers (digits, comma-separated). The bot alerts them when a chat is handed over.
+COUNSELOR_ALERT_NUMBERS = [re.sub(r"\D", "", n) for n in os.environ.get("COUNSELOR_ALERT_NUMBERS", "").split(",")
+                           if re.sub(r"\D", "", n)]
+# Approved template for alerts, with 3 variables: {{1}} client name, {{2}} what she needs, {{3}} number ending.
+# Without it the alert goes as plain text, which WhatsApp only delivers if that counselor messaged the
+# hotline in the last 24 hours.
+COUNSELOR_ALERT_TEMPLATE = os.environ.get("COUNSELOR_ALERT_TEMPLATE", "").strip()
+COUNSELOR_ALERT_LANGUAGE = os.environ.get("COUNSELOR_ALERT_LANGUAGE", "en").strip()
+# If a client is still waiting (no counselor reply yet) and writes again, remind counselors after this long.
+COUNSELOR_REALERT_HOURS = float(os.environ.get("COUNSELOR_REALERT_HOURS", "2"))
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+HUMAN_STATUSES = {"needs_human", "URGENT", "completed", "taken_over_by_staff", "DELETION_REQUESTED"}
+
 # In-memory cache; the Google Sheet "Sessions" tab is the source of truth across restarts.
 sessions = {}
 session_locks = {}
@@ -162,16 +175,21 @@ def send_list(recipient_id, body_text, button_label, rows):
     })
 
 
-def send_template(recipient_id, template_name, language_code):
+def send_template(recipient_id, template_name, language_code, placeholders=None, log=True):
     """A pre-approved WhatsApp template (needed to message someone outside the 24-hour window)."""
-    log_message(recipient_id, "bot", f"[template {template_name}]")
+    if log:
+        log_message(recipient_id, "bot", f"[template {template_name}]")
     if USE_INFOBIP:
-        return infobip.send_template(recipient_id, template_name, language_code)
+        return infobip.send_template(recipient_id, template_name, language_code, placeholders)
+    template = {"name": template_name, "language": {"code": language_code}}
+    if placeholders:
+        template["components"] = [{"type": "body", "parameters": [
+            {"type": "text", "text": str(p)} for p in placeholders]}]
     return send_meta_request({
         "messaging_product": "whatsapp",
         "to": recipient_id,
         "type": "template",
-        "template": {"name": template_name, "language": {"code": language_code}},
+        "template": template,
     })
 
 
@@ -321,6 +339,97 @@ def hand_to_human(session, status="needs_human"):
     session["step"] = "HUMAN"
 
 
+ALERT_REASONS = {
+    "URGENT": "URGENT - danger signs, please reply now",
+    "completed": "finished the questions, waiting for you",
+    "DELETION_REQUESTED": "asked us to delete her data",
+    "needs_human": "asked for a counselor",
+}
+CATEGORY_LABELS = {"1": "safe abortion with pills", "2": "already took the pills", "3": "family planning",
+                   "4": "something else"}
+
+
+def alert_text_parts(session, reminder=False):
+    data = session.get("data", {})
+    name = data.get("name") or ""
+    if not name or name == "Friend":
+        name = "(no name given)"
+    reason = ALERT_REASONS.get(session.get("status"), "needs a counselor")
+    if reminder:
+        reason = "still waiting for a reply"
+    need = data.get("category") or ""
+    need = CATEGORY_LABELS.get(str(need), need)
+    if need:
+        reason = f"{reason} ({str(need)[:40]})"
+    return name[:40], reason, session["phone"][-4:]
+
+
+def alert_counselors(session, reminder=False):
+    """Tell counselors on their own WhatsApp that a chat needs them. Never sends anything to the client."""
+    if not COUNSELOR_ALERT_NUMBERS or session["phone"] in COUNSELOR_ALERT_NUMBERS:
+        return
+    name, reason, ending = alert_text_parts(session, reminder)
+    session["alerted_at"] = now_iso()
+    for number in COUNSELOR_ALERT_NUMBERS:
+        if COUNSELOR_ALERT_TEMPLATE:
+            r = send_template(number, COUNSELOR_ALERT_TEMPLATE, COUNSELOR_ALERT_LANGUAGE, [name, reason, ending],
+                              log=False)
+        else:
+            text = (f"{'🚨' if session.get('status') == 'URGENT' else '🔔'} *Aunty Queen: a client needs you*\n"
+                    f"Name: {name}\nWhy: {reason}\nNumber ending: …{ending}\n\n"
+                    "Reply to her from the hotline WhatsApp. Type #bot in her chat when you're done.")
+            if PUBLIC_URL:
+                text += f"\nHer answers: {PUBLIC_URL}/dashboard/chat?phone={session['phone']}"
+            r = send_counselor_text(number, text)
+        print(f"[alert] {'reminder ' if reminder else ''}to …{number[-4:]} for …{ending}: "
+              f"{getattr(r, 'status_code', 'no response')}")
+
+
+def send_counselor_text(number, text):
+    """Plain text to a counselor, kept out of the client message log."""
+    if USE_INFOBIP:
+        return infobip.send_text(number, text)
+    return send_meta_request({"messaging_product": "whatsapp", "recipient_type": "individual", "to": number,
+                              "type": "text", "text": {"body": text}})
+
+
+def still_waiting(session):
+    """Handed over, no counselor reply since the last alert, and the last alert was a while ago."""
+    if session.get("status") == "taken_over_by_staff" or not session.get("alerted_at"):
+        return False
+    replied, alerted = session.get("staff_replied_at") or "", session["alerted_at"]
+    if replied and replied >= alerted:
+        return False
+    waited = hours_since(alerted)
+    return waited is not None and waited >= COUNSELOR_REALERT_HOURS
+
+
+def human_session_from_contact(phone):
+    """If the session was lost (restart, Sheet hiccup) but this person was recently handed to a counselor,
+    stay quiet instead of starting the welcome again."""
+    contact = load_contact(phone) or {}
+    if contact.get("last_status") not in HUMAN_STATUSES:
+        return None
+    waited = hours_since(contact.get("last_seen") or "")
+    if waited is None or waited / 24 >= HUMAN_MODE_RESET_DAYS:
+        return None
+    session = new_session(phone)
+    session["intake_id"] = contact.get("last_intake_id") or session["intake_id"]
+    hand_to_human(session, status=contact["last_status"])
+    session["updated_at"] = contact.get("last_seen")
+    session["started_at"] = contact.get("last_seen")
+    session["alerted_at"] = contact.get("last_seen")  # don't re-alert straight away for an old handover
+    print(f"[handover] {phone}: session missing, kept in counselor mode from contact status")
+    return session
+
+
+def hours_since(iso):
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds() / 3600
+    except Exception:
+        return None
+
+
 # =============================================================================
 # WEBHOOK ROUTES
 # =============================================================================
@@ -416,6 +525,7 @@ def handle_staff_echo(echo):
             store_session(fresh)
             print(f"[handover] {client} returned to bot by staff")
             return
+        session["staff_replied_at"] = now_iso()
         if session.get("mode") != "human":
             hand_to_human(session, status="taken_over_by_staff")
             save_intake(session)
@@ -457,9 +567,17 @@ def handle_client_message(msg):
             user_input = interactive[kind]["title"]
     log_message(sender_id, "client", user_input or f"[{msg_type}]")
 
+    if sender_id in COUNSELOR_ALERT_NUMBERS:
+        # A counselor's own phone: never run the intake. Writing here also keeps plain-text alerts deliverable.
+        send_counselor_text(sender_id, "✅ Aunty Queen alerts are on for this number. You'll get a message "
+                                       "here whenever a client needs a counselor.")
+        return
+
     with lock_for(sender_id):
         session = load_session(sender_id)
         low = user_input.strip().strip(".!").lower()
+        if session is None:
+            session = human_session_from_contact(sender_id)
 
         if low in STOP_WORDS:
             save_contact(sender_id, opted_out="yes", opted_out_at=now_iso())
@@ -477,6 +595,9 @@ def handle_client_message(msg):
                 age_days = 0
             if age_days < HUMAN_MODE_RESET_DAYS:
                 # A counselor is handling this chat in the WhatsApp Business app; the bot (and AI) stay off.
+                if still_waiting(session):
+                    threading.Thread(target=alert_counselors, args=(session, True), daemon=True).start()
+                    session["alerted_at"] = now_iso()
                 store_session(session)
                 return
             session = None
@@ -513,6 +634,11 @@ def handle_client_message(msg):
                 handle_answer(session, user_input, button_id)
         except Exception as e:
             print(f"[ERROR in flow]: {e}")
+        if (session.get("mode") == "human" and not session.get("alerted_at")
+                and session.get("status") != "taken_over_by_staff"):
+            session["alerted_at"] = now_iso()
+            threading.Thread(target=alert_counselors, args=(dict(session, data=dict(session["data"])),),
+                             daemon=True).start()
         store_session(session)
         save_intake(session)
         if session.get("mode") == "human" and not session.get("summarized"):

@@ -158,5 +158,28 @@ one per language; Meta approves it in about a day). Keep it neutral, it may be s
 The dashboard only sends to people who didn't reply STOP, haven't written in the last 7 days and
 got no broadcast in the last 30 days. Each template message costs about US$0.036 (marketing) or $0.006 (utility).
 
+## Counselor alerts and handover
+
+The bot goes quiet as soon as it hands a chat over (the client asks for a person, finishes the questions, or
+sends danger words) and as soon as a counselor types in the chat from the hotline phone. Type `#bot` in the
+client's chat to give it back to the bot.
+
+To alert counselors on their own WhatsApp, add in Render:
+
+| Variable | Value |
+|---|---|
+| `COUNSELOR_ALERT_NUMBERS` | counselor numbers, digits only, comma-separated, e.g. `2376XXXXXXXX,2376YYYYYYYY` |
+| `COUNSELOR_ALERT_TEMPLATE` | name of the approved alert template (optional, see below) |
+| `COUNSELOR_REALERT_HOURS` | remind again if the client writes and nobody has replied after this many hours (default 2) |
+
+Without a template, alerts go as plain text, which WhatsApp only delivers if that counselor messaged the
+hotline in the last 24 hours (each counselor can send "hi" to the hotline every morning; the bot answers
+"alerts are on"). For reliable alerts, create a **Utility** template in Infobip (WhatsApp > Templates),
+language English, with this body, and put its name in `COUNSELOR_ALERT_TEMPLATE`:
+
+> Aunty Queen: a client needs a counselor. Name: {{1}}. Reason: {{2}}. Number ending: {{3}}. Please reply from the hotline WhatsApp.
+
+Alerts never go to the client and contain no health details beyond the reason.
+
 ## Not done yet
 - **French review:** a French-speaking counselor should read every French text in `messages.py`.
