@@ -83,7 +83,7 @@ def send_list(recipient_id, body_text, button_label, rows):
     })
 
 
-def send_template(recipient_id, template_name, language_code):
+def send_template(recipient_id, template_name, language_code, placeholders=None):
     """A Meta-approved template, registered in the Infobip portal (WhatsApp > Templates)."""
     return _post("/whatsapp/1/message/template", {
         "messages": [{
@@ -91,7 +91,7 @@ def send_template(recipient_id, template_name, language_code):
             "to": recipient_id,
             "content": {
                 "templateName": template_name,
-                "templateData": {"body": {"placeholders": []}},
+                "templateData": {"body": {"placeholders": [str(p) for p in (placeholders or [])]}},
                 "language": language_code,
             },
         }]
@@ -150,6 +150,9 @@ def split_webhook(data):
     Anything unrecognised is logged (field names only) so the format can be checked.
     """
     client_messages, staff_echoes = [], []
+    if isinstance(data.get("entry"), list):
+        # Business app echoes (counselor replies from the phone) arrive in Meta's own format.
+        return client_messages, meta_format_echoes(data)
     results = data.get("results")
     if not isinstance(results, list):
         print(f"[Infobip] unrecognised webhook, top-level keys: {sorted(data.keys())}")
@@ -173,3 +176,44 @@ def split_webhook(data):
             continue
         client_messages.append(to_meta_message(result))
     return client_messages, staff_echoes
+
+
+def _echo_text(item):
+    text = item.get("text")
+    if isinstance(text, dict):
+        return text.get("body", "")
+    if isinstance(text, str):
+        return text
+    for kind in ("image", "video", "document", "audio", "sticker"):
+        if kind in item:
+            return (item[kind] or {}).get("caption") or f"[{kind}]"
+    return f"[{item.get('type') or 'message'}]"
+
+
+def meta_format_echoes(data):
+    """Counselor messages sent from the WhatsApp Business app, forwarded by Infobip in Meta's webhook shape.
+
+    Meta's coexistence echo: entry[].changes[] with field "smb_message_echoes" and
+    value.message_echoes[] = {"from": our number, "to": client, "text": {"body": ...}}.
+    """
+    echoes = []
+    for entry in data.get("entry") or []:
+        for change in (entry or {}).get("changes") or []:
+            field = change.get("field")
+            value = change.get("value") or {}
+            items = value.get("message_echoes") or []
+            if field != "smb_message_echoes" and not items:
+                # Messages sent from our own number in any other shape also count as a counselor reply.
+                items = [m for m in value.get("messages") or []
+                         if INFOBIP_SENDER and (m.get("from") or "").lstrip("+") == INFOBIP_SENDER]
+            if not items:
+                print(f"[Infobip] Meta-format webhook ignored, field={field}, value keys: {sorted(value.keys())}")
+                continue
+            for item in items:
+                client = (item.get("to") or "").lstrip("+")
+                if not client:
+                    print(f"[Infobip] echo without 'to', fields: {sorted(item.keys())}")
+                    continue
+                print(f"[Infobip] staff echo for {client} (Meta format, field={field})")
+                echoes.append({"to": client, "text": {"body": _echo_text(item)}})
+    return echoes
