@@ -354,7 +354,7 @@ def alert_text_parts(session, reminder=False):
     name = data.get("name") or ""
     if not name or name == "Friend":
         name = "(no name given)"
-    reason = ALERT_REASONS.get(session.get("status"), "needs a counselor")
+    reason = session.get("alert_reason") or ALERT_REASONS.get(session.get("status"), "needs a counselor")
     if reminder:
         reason = "still waiting for a reply"
     need = data.get("category") or ""
@@ -607,7 +607,18 @@ def handle_client_message(msg):
             session = start_new_conversation(sender_id)
 
         if msg_type not in ("text", "interactive"):
+            if session.get("typed_only_sent"):
+                # Second voice note / photo: stop repeating ourselves and get a counselor to listen.
+                hand_to_human(session, status="needs_human")
+                session["alert_reason"] = f"sent {msg_type} messages the bot can't read"
+                session["alerted_at"] = now_iso()
+                threading.Thread(target=alert_counselors, args=(dict(session, data=dict(session["data"])),),
+                                 daemon=True).start()
+                store_session(session)
+                save_intake(session)
+                return
             say(session, "typed_only")
+            session["typed_only_sent"] = True
             store_session(session)
             return
 
