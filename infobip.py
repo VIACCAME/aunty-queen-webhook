@@ -190,6 +190,14 @@ def _echo_text(item):
     return f"[{item.get('type') or 'message'}]"
 
 
+def _contact_id(value):
+    for c in value.get("contacts") or []:
+        cid = (c or {}).get("wa_id") or (c or {}).get("waId")
+        if cid:
+            return cid
+    return ""
+
+
 def meta_format_echoes(data):
     """Counselor messages sent from the WhatsApp Business app, forwarded by Infobip in Meta's webhook shape.
 
@@ -201,8 +209,9 @@ def meta_format_echoes(data):
         for change in (entry or {}).get("changes") or []:
             field = change.get("field")
             value = change.get("value") or {}
-            items = value.get("message_echoes") or []
-            if field != "smb_message_echoes" and not items:
+            # Infobip sends Meta's keys in camelCase (messageEchoes); accept both spellings.
+            items = value.get("message_echoes") or value.get("messageEchoes") or []
+            if field not in ("smb_message_echoes", "smbMessageEchoes") and not items:
                 # Messages sent from our own number in any other shape also count as a counselor reply.
                 items = [m for m in value.get("messages") or []
                          if INFOBIP_SENDER and (m.get("from") or "").lstrip("+") == INFOBIP_SENDER]
@@ -210,7 +219,7 @@ def meta_format_echoes(data):
                 print(f"[Infobip] Meta-format webhook ignored, field={field}, value keys: {sorted(value.keys())}")
                 continue
             for item in items:
-                client = (item.get("to") or "").lstrip("+")
+                client = str(item.get("to") or item.get("recipient") or _contact_id(value) or "").lstrip("+")
                 if not client:
                     print(f"[Infobip] echo without 'to', fields: {sorted(item.keys())}")
                     continue
